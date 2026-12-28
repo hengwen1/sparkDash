@@ -1635,7 +1635,12 @@ export class SparkMonitor {
    * kind "mac" likewise starts from a generic Apple Silicon summary.
    */
   _detectHardwareInBackground() {
-    if (this.spark?.kind !== "host" && this.spark?.kind !== "mac" && this.spark?.kind !== "nas") return;
+    if (
+      this.spark?.kind !== "host" &&
+      this.spark?.kind !== "mac" &&
+      this.spark?.kind !== "nas" &&
+      this.spark?.kind !== "spark"
+    ) return;
     const collector = this.collector;
     const detectPromise =
       this.spark?.kind === "host" && this.spark?.platform === "windows"
@@ -1644,6 +1649,13 @@ export class SparkMonitor {
     void detectPromise
       .then((detected) => {
         if (this._stopped || !detected || collector !== this.collector) return;
+        // A regular DGX Spark keeps its static GB10 summary; Jetson Thor is
+        // identified by its L4T release and replaces the GB10 placeholder.
+        if (this.spark?.kind === "spark") {
+          if (!detected.osVersion?.startsWith("L4T ")) return;
+          this._hardwareSummary = { ...this._hardwareSummary, ...detected };
+          return;
+        }
         // The Linux detector labels every box a "Linux GPU host"; a NAS keeps
         // its own label (refined by the NAS probe's platform identity).
         const { device, ...rest } = detected;

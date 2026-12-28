@@ -16,6 +16,7 @@ import { RoceSampler } from "./roce.js";
 import { KernelJournal } from "./kernelJournal.js";
 import { NvidiaSmiStream, dmonAssembler, gpuQueryAssembler } from "./nvidiaSmiStream.js";
 import { IntelSudoGate, IntelVramCache, buildIntelProbeScript, parseIntelProbe, sampleIntelCards } from "./intelGpu.js";
+import { buildThorProbeScript, mergeThorIntoGpu, parseThorProbe, readLocalThorProbe } from "./jetsonThor.js";
 import { MAC_MEMORY_CMD, macMemoryFromOutput } from "./macMemory.js";
 import {
   WINDOWS_GPU_SCRIPT,
@@ -92,6 +93,7 @@ export function collectionWasSuccessful(result) {
 }
 
 const NVIDIA_SIDE_FAILED = Symbol("sparkdash.nvidiaSideFailed");
+const POWER_LIMIT_MEASURED = Symbol("sparkdash.powerLimitMeasured");
 
 /** True when nvidia-smi is installed but gave no devices on a host that has an Intel card. */
 export function nvidiaSideFailed(result) {
@@ -448,7 +450,7 @@ export function parseMacIoregDiskStats(output) {
   return { readBytes, writeBytes };
 }
 
-const REMOTE_GPU_SECTIONS = new Set(["NVIDIA", "NVIDIA_VRAM", "NVIDIA_APPS", "AMD", "AMD_LIMITS", "INTEL", "MEMINFO", "CLOCK_CAP"]);
+const REMOTE_GPU_SECTIONS = new Set(["NVIDIA", "NVIDIA_VRAM", "NVIDIA_APPS", "AMD", "AMD_LIMITS", "INTEL", "THOR", "MEMINFO", "CLOCK_CAP"]);
 
 /**
  * Split the remote GPU probe output into named sections. A section starts at a
@@ -883,7 +885,13 @@ export class SystemCollector {
       this._readLocalClockCap(),
       this._probeIntelLocal(vramRead),
     ]);
+    const thor = readLocalThorProbe({
+      sysRoot: this._sysRoot(),
+      procRoot: this._hasHostProc() ? HOST_PATHS.PROC : "/proc",
+      etcRoot: this._hasHostProc() ? path.join(HOST_PATHS.ROOT, "etc") : "/etc",
+    });
     const nvidiaDevices = this._parseGpuLines(gpuOut ?? "");
+    const rawPowerLimitMeasured = nvidiaDevices.some((d) => d[POWER_LIMIT_MEASURED] === true);
     this._applyClockCap(nvidiaDevices, clockCapMHz);
     const intelDevices = this._intelDevices(this._sampleIntel(intelOut, vramRead), nvidiaDevices.length + amd.devices.length);
     const otherDevices = [...amd.devices, ...intelDevices];
@@ -912,7 +920,7 @@ export class SystemCollector {
     const apps = this._cachedApps();
     const processes = this._topProcesses(apps);
 
-    return markNvidiaSideFailed({
+    const gpuResult = {
       temperature: gpu.temperature,
       usage: gpu.usage,
       power: { draw: gpu.powerDraw, limit: gpu.powerLimit, systemDraw },
@@ -931,7 +939,11 @@ export class SystemCollector {
         vramUsed: devices.some((device) => device.metricAvailability?.vramUsed !== false),
         vramTotal: devices.some((device) => device.metricAvailability?.vramTotal !== false),
       },
-    }, nvidiaFailed);
+    };
+    return markNvidiaSideFailed(
+      mergeThorIntoGpu(gpuResult, thor, { rawPowerLimitMeasured }),
+      nvidiaFailed
+    );
   }
 
   /** Whether nvidia-smi exists on the host. Cached for 10 minutes; only asked when it just failed. */
@@ -1266,7 +1278,7 @@ export class SystemCollector {
       const usage = rawUsage ?? 0;
       const powerDraw = rawPowerDraw ?? 0;
       const powerLimit = rawPowerLimit ?? (windowsAdapter ? 0 : 120);
-      return {
+      const deviceObj = {
         vendor,
         index,
         physicalIndex: index,
@@ -1297,6 +1309,13 @@ export class SystemCollector {
           vramTotal: !windowsAdapter,
         },
       };
+      // Non-enumerable flag so Thor can drop the hardcoded GB10 120 W fallback
+      // without adding fields to non-Thor snapshots.
+      Object.defineProperty(deviceObj, POWER_LIMIT_MEASURED, {
+        value: rawPowerLimit != null,
+        enumerable: false,
+      });
+      return deviceObj;
     });
   }
 
@@ -2183,6 +2202,7 @@ export class SystemCollector {
         "if command -v nvidia-smi >/dev/null 2>&1; then printf '\\n__NVIDIA__\\n'; nvidia-smi --query-gpu=temperature.gpu,utilization.gpu,power.draw,power.limit,clocks.current.sm,clocks.max.sm,clocks_throttle_reasons.hw_thermal_slowdown,clocks_throttle_reasons.sw_thermal_slowdown,clocks_throttle_reasons.hw_slowdown,clocks_throttle_reasons.sw_power_cap,index,name,uuid,fan.speed,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max --format=csv,noheader,nounits 2>/dev/null; printf '\\n__NVIDIA_VRAM__\\n'; nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null; printf '\\n__NVIDIA_APPS__\\n'; nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory,gpu_uuid --format=csv,noheader,nounits 2>/dev/null; fi",
         `${AMD_SMI_RESOLVER}; if [ -n "$amd_smi" ]; then printf '\\n__AMD__\\n'; "$amd_smi" metric -u -p -m -t --json 2>/dev/null; printf '\\n__AMD_LIMITS__\\n'; "$amd_smi" static -l --json 2>/dev/null; fi`,
         `printf '\\n__INTEL__\\n'; ${buildIntelProbeScript({ sudo: this._intelSudo.allowed && getSettings().intelVramSudo, vram: vramRead })}`,
+        `printf '\\n__THOR__\\n'; ${buildThorProbeScript()}`,
         "printf '\\n__MEMINFO__\\n'; grep -E 'MemTotal|MemAvailable' /proc/meminfo 2>/dev/null",
         `printf '\\n__CLOCK_CAP__\\n'; ${CLOCK_CAP_CMD}`,
       ].join("; ");
@@ -2196,6 +2216,7 @@ export class SystemCollector {
       const amdMetrics = section("AMD");
       const amdLimits = section("AMD_LIMITS");
       const intelOut = section("INTEL");
+      const thorOut = section("THOR");
       const meminfoOut = section("MEMINFO");
       // Keep compatibility with existing injected executor fixtures and older command results.
       const legacy = !("MEMINFO" in sections);
@@ -2205,6 +2226,8 @@ export class SystemCollector {
       const cliDevices = this._parseGpuLines(legacy ? (legacySections[0] || "") : gpuOut, {
         source: this.isWindows ? "windows" : "nvidia",
       });
+      const rawPowerLimitMeasured = cliDevices.some((d) => d[POWER_LIMIT_MEASURED] === true);
+      const thor = legacy ? null : parseThorProbe(thorOut);
       this._applyClockCap(cliDevices, parseClockCap(clockCapOut));
       const perDeviceVram = this._parseVramLines(legacy ? (legacySections[1] || "") : memFields);
       const apps = this._parseComputeApps(legacy ? (legacySections[2] || "") : computeOut);
@@ -2329,7 +2352,7 @@ export class SystemCollector {
         ...(sharedUsedMB != null && sharedUsedMB > 0 ? { sharedUsed: sharedUsedMB } : {}),
       };
 
-      return markNvidiaSideFailed({
+      const gpuResult = {
         temperature: gpu.temperature,
         usage: gpu.usage,
         power: { draw: gpu.powerDraw, limit: gpu.powerLimit, systemDraw },
@@ -2348,7 +2371,11 @@ export class SystemCollector {
           vramUsed: gpuDevices.some((device) => device.metricAvailability?.vramUsed !== false),
           vramTotal: gpuDevices.some((device) => device.metricAvailability?.vramTotal !== false),
         },
-      }, nvidiaFailed);
+      };
+      return markNvidiaSideFailed(
+        mergeThorIntoGpu(gpuResult, thor, { rawPowerLimitMeasured }),
+        nvidiaFailed
+      );
     } catch (err) {
       console.error(`[SystemCollector] Remote GPU error for ${this.spark.id}:`, err.message);
       return this._defaultGpu();
@@ -3502,6 +3529,7 @@ export class SystemCollector {
       let cpuinfo = "";
       let meminfo = "";
       let coresParsed = null;
+      let thorInfo = null;
       if (this.spark.isLocal) {
         const results = await Promise.all([
           this._nvidiaSmi(
@@ -3514,6 +3542,11 @@ export class SystemCollector {
         cpuinfo = results[1];
         meminfo = results[2];
         coresParsed = (cpuinfo.match(/processor\s*:/g) || []).length;
+        thorInfo = readLocalThorProbe({
+          sysRoot: this._sysRoot(),
+          procRoot: this._hasHostProc() ? HOST_PATHS.PROC : "/proc",
+          etcRoot: this._hasHostProc() ? path.join(HOST_PATHS.ROOT, "etc") : "/etc",
+        });
       } else {
         const out = await this._sshExec(this.spark, [
           // A NAS has no GPU: do not run nvidia-smi on it.
@@ -3524,6 +3557,8 @@ export class SystemCollector {
           "grep -E 'processor\\s*:' /proc/cpuinfo | wc -l",
           "echo '---'",
           "grep -E 'MemTotal' /proc/meminfo",
+          "echo '---'",
+          buildThorProbeScript(),
         ].join("; "));
         const parts = out.split("---");
         smiOut = parts[0]?.trim() || "";
@@ -3531,6 +3566,7 @@ export class SystemCollector {
         meminfo = parts[3]?.trim() || "";
         const n = parseInt(parts[2]?.trim() || "", 10);
         coresParsed = Number.isInteger(n) && n > 0 ? n : null;
+        thorInfo = parts[4] ? parseThorProbe(parts[4]) : null;
       }
 
       const { gpuChip, gpuCount, cudaDriver } = this._describeGpus(smiOut);
@@ -3544,8 +3580,8 @@ export class SystemCollector {
         ? Math.max(1, Math.round(parseInt(memMatch[1], 10) / 1024 / 1024))
         : null;
 
-      return {
-        device: "Linux GPU host",
+      const summary = {
+        device: thorInfo?.model || (thorInfo ? "NVIDIA Jetson AGX Thor" : "Linux GPU host"),
         cpuModel,
         cpuCores,
         totalMemoryGB,
@@ -3554,6 +3590,8 @@ export class SystemCollector {
         cudaDriver,
         storageModel: null,
       };
+      if (thorInfo?.tegraRelease) summary.osVersion = `L4T ${thorInfo.tegraRelease}`;
+      return summary;
     } catch {
       return null;
     }
